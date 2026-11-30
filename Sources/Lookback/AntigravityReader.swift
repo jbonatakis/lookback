@@ -103,12 +103,27 @@ public struct AntigravityReader: SessionReader {
         let dates = ISO8601DateFormatter()
         let fractionalDates = ISO8601DateFormatter()
         fractionalDates.formatOptions.insert(.withFractionalSeconds)
-        var steps: [Int: (role: MessageRole, date: Date?, blocks: [MessageBlock])] = [:]
+        struct Step {
+            var role: MessageRole
+            var date: Date?
+            var blocks: [MessageBlock]
+            var callCount = 0
+            var result: (Data, Bool)?
+        }
+        var steps: [Int: Step] = [:]
         try TranscriptFile.forEachRow(in: transcript(id)) { step in
-            guard let index = step["step_index"] as? Int, let type = step["type"] as? String,
-                  type == "USER_INPUT" || type == "PLANNER_RESPONSE" else { return }
-            // Updates replace the previous step even if its new content is empty.
+            guard let index = step["step_index"] as? Int, index >= 0 else { return }
+            // An update replaces its old slot, even when the replacement is empty.
             steps[index] = nil
+            let date = (step["created_at"] as? String).flatMap { dates.date(from: $0) ?? fractionalDates.date(from: $0) }
+            let type = step["type"] as? String
+            if type == "GENERIC" {
+                guard let status = step["status"] as? String, ["DONE", "ERROR"].contains(status),
+                      let content = step["content"] as? String else { return }
+                steps[index] = Step(role: .tool, date: date, blocks: [], result: try Self.result(content, failed: status == "ERROR"))
+                return
+            }
+            guard type == "USER_INPUT" || type == "PLANNER_RESPONSE" else { return }
             let isUser = type == "USER_INPUT"
             var blocks: [MessageBlock] = []
             if var text = step["content"] as? String {
@@ -119,21 +134,62 @@ public struct AntigravityReader: SessionReader {
                 text = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty { blocks.append(.text(text)) }
             }
-            for (offset, call) in (step["tool_calls"] as? [Any] ?? []).enumerated() {
+            let textCount = blocks.count
+            let calls = step["tool_calls"] as? [Any] ?? []
+            for (offset, call) in calls.enumerated() {
                 guard let call = call as? Row, let name = call["name"] as? String else { continue }
                 let input = call["args"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed, .sortedKeys]) }
                 blocks.append(.toolCall(id: "\(index)-\(offset)", name: name, inputJSON: input))
             }
             guard !blocks.isEmpty else { return }
-            let timestamp = (step["created_at"] as? String).flatMap { dates.date(from: $0) ?? fractionalDates.date(from: $0) }
-            steps[index] = (isUser ? .user : .assistant, timestamp, blocks)
+            let complete = blocks.count - textCount == calls.count
+            steps[index] = Step(role: isUser ? .user : .assistant, date: date, blocks: blocks, callCount: complete ? calls.count : 0)
         }
         var messages: [SessionMessage] = []
+        var resultOwners: [Int: String] = [:]
         for (index, step) in steps.sorted(by: { $0.key < $1.key }) {
+            var blocks = step.blocks
+            if let (output, failed) = step.result {
+                guard let owner = resultOwners[index] else { continue }
+                blocks = [.toolResult(callID: owner, contentJSON: output, isError: failed)]
+            } else if step.role == .assistant, step.callCount > 0, index < Int.max - step.callCount {
+                // AGY reserves the following numbered slots for this planner batch in call order.
+                // Unnumbered/missing or extra results do not establish a complete correspondence.
+                let slots = (index + 1)...(index + step.callCount)
+                if slots.allSatisfy({ steps[$0]?.result != nil }), steps[slots.upperBound + 1]?.result == nil {
+                    for slot in slots { resultOwners[slot] = "\(index)-\(slot - slots.lowerBound)" }
+                }
+            }
             messages.append(SessionMessage(id: "step-\(index)", parentID: messages.last?.id,
                                            timestamp: step.date, role: step.role,
-                                           blocks: step.blocks, recordedIndex: messages.count))
+                                           blocks: blocks, recordedIndex: messages.count))
         }
         return SessionHistory(id: id, conversation: messages, recordedMessages: messages, info: info)
+    }
+
+    private static func result(_ content: String, failed: Bool) throws -> (Data, Bool) {
+        // Only the status line in the provider envelope is an exit code. The command's
+        // own stdout may contain identical text.
+        var body = content.replacingOccurrences(of: "\r\n", with: "\n")[...]
+        while let end = body.firstIndex(of: "\n") {
+            let line = body[..<end]
+            guard line.hasPrefix("Created At: ") || line.hasPrefix("Completed At: ") else { break }
+            body = body[body.index(after: end)...]
+        }
+        var value: [String: Any] = ["output": String(body)]
+        let end = body.firstIndex(of: "\n") ?? body.endIndex
+        let line = body[..<end], prefix = "Command exited with code "
+        var isError = failed
+        if line.hasPrefix(prefix), line.last == ".", let code = Int(line.dropFirst(prefix.count).dropLast()) {
+            value["exit_code"] = code
+            isError = failed || code != 0
+            var output = body[end...].drop(while: { $0 == "\n" })
+            if output.hasPrefix("Command output:") {
+                let rest = output.dropFirst("Command output:".count)
+                if rest.isEmpty || rest.first == "\n" { output = rest.drop(while: { $0 == "\n" }) }
+            }
+            value["output"] = String(output)
+        }
+        return (try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), isError)
     }
 }
