@@ -35,7 +35,7 @@ The session header supplies the project and native ID. Lookback scopes the ID to
 
 ## Read Google Antigravity CLI sessions
 
-Use `AntigravityReader()` or `swift run lookback-demo --source antigravity --list`. The reader discovers projects in the local SQLite catalog under `~/.gemini/antigravity-cli` and reads prompts, replies, tool names, and recorded tool arguments from generated transcripts. Pass `directory:` to select a different Antigravity CLI store.
+Use `AntigravityReader()` or `swift run lookback-demo --source antigravity --list`. The reader discovers projects in the local SQLite catalog under `~/.gemini/antigravity-cli` and reads prompts, replies, tool names, and recorded tool arguments from generated transcripts. Pass `directory:` to select a different Antigravity CLI store. The CLI records results in numbered slots after a planner batch. Complete batches expose tool-result blocks linked to the matching call, including recorded command output and exit codes.
 
 ## Choose a view
 
